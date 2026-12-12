@@ -1,5 +1,4 @@
 # English translations for Liasio. MIT license.
-#, fuzzy
 msgid ""
 msgstr ""
 "Project-Id-Version: Liasio 0.4.0\n"
@@ -239,6 +238,10 @@ msgstr "Remove %(name)s"
 #: static/upload.js:106
 msgid "Chemins déjà sélectionnés conservés, sans remplacement."
 msgstr "Already selected paths were kept without replacement."
+
+#: static/upload.js
+msgid "Un chemin ne peut pas être à la fois un fichier et un dossier."
+msgstr "A path cannot be both a file and a folder."
 
 #: static/upload.js:108
 msgid "Maximum : 100 fichiers et 20 niveaux de dossiers par sélection."

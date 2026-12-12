@@ -11,7 +11,9 @@ from django.core import mail
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command, CommandError
+from django.db import connection, transaction
 from django.test import Client, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from vault.mfa import cipher, consume_code, recovery_codes
@@ -62,6 +64,15 @@ class MFATests(IsolatedFiles, TestCase):
         self.user.refresh_from_db()
         self.assertEqual(len(self.user.recovery_codes), 9)
         self.assertFalse(consume_code(self.user, self.codes[0]))
+
+    def test_replayed_totp_never_runs_the_recovery_password_hashers(self):
+        self.enable()
+        self.user.mfa_last_step = int(timezone.now().timestamp() // 30) + 2
+        with patch("vault.mfa.check_password") as check:
+            self.assertFalse(consume_code(self.user, "123456"))
+            self.assertFalse(consume_code(self.user, "invalid"))
+            check.assert_not_called()
+        self.assertTrue(consume_code(self.user, self.codes[0].lower()))
 
     def test_pending_login_expires_and_password_change_invalidates_it(self):
         self.enable()
@@ -293,7 +304,9 @@ class ResumableTests(IsolatedFiles, TestCase):
         session = self.start().json()
         self.block(session, b"hello")
         with self.captureOnCommitCallbacks(execute=True):
-            self.client.post(f"/uploads/{session['id']}/cancel/")
+            for _ in range(2):
+                response = self.client.post(f"/uploads/{session['id']}/cancel/")
+                self.assertEqual(response.json(), {"state": "canceled"})
         self.assertFalse((settings.UPLOAD_STAGING_ROOT / session["id"]).exists())
         self.user.refresh_from_db()
         self.assertEqual(self.user.reserved_bytes, 0)
@@ -305,6 +318,47 @@ class ResumableTests(IsolatedFiles, TestCase):
         cleanup_expired()
         self.user.refresh_from_db()
         self.assertEqual(self.user.reserved_bytes, 0)
+
+    def test_pending_manifest_uses_one_parts_query_for_five_sessions(self):
+        for i in range(5):
+            self.assertEqual(self.start(path=f"file-{i}.txt").status_code, 201)
+        # Isolate part lookups from workspace and login-session middleware.
+        with CaptureQueriesContext(connection) as queries:
+            result = self.client.get(f"/collections/{self.item.pk}/uploads/pending/")
+        self.assertEqual(len(result.json()["sessions"]), 5)
+        self.assertEqual(
+            sum('FROM "vault_uploadpart"' in row["sql"] for row in queries), 1
+        )
+
+    def test_account_erasure_removes_staged_and_committed_bytes_only_after_commit(self):
+        complete = self.collection(self.user)
+        blob = Path(complete.files.get().blob.path)
+        session = self.start().json()
+        self.block(session, b"hello")
+        directory = settings.UPLOAD_STAGING_ROOT / session["id"]
+        other = self.collection(self.account("other@example.com"))
+        with self.captureOnCommitCallbacks(execute=True):
+            with transaction.atomic():
+                call_command(
+                    "erase_user", self.user.email, confirm=True, stdout=io.StringIO()
+                )
+                self.assertTrue(blob.exists())
+                self.assertTrue(directory.is_dir())
+        self.assertFalse(directory.exists())
+        self.assertFalse(blob.exists())
+        self.assertTrue(Path(other.files.get().blob.path).exists())
+        self.assertFalse(UploadSession.objects.filter(pk=session["id"]).exists())
+
+    def test_restore_check_validates_pending_manifest_and_staged_offsets(self):
+        session = self.start().json()
+        self.block(session, b"hello")
+        part = UploadSession.objects.get(pk=session["id"]).parts.get()
+        call_command("verify_storage", stdout=io.StringIO())
+        part.size = 4
+        part.save(update_fields=["size"])
+        with self.assertRaisesMessage(CommandError, "Manifest size mismatch") as caught:
+            call_command("verify_storage", stdout=io.StringIO())
+        self.assertIn("Invalid staged offset", str(caught.exception))
 
     def test_quota_and_duplicate_reservations_are_atomic(self):
         self.user.quota_bytes = 15

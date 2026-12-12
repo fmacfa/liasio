@@ -22,12 +22,14 @@ class AccountForm(forms.Form):
     password = forms.CharField(
         label=_("Mot de passe"),
         max_length=128,
+        strip=False,
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
         help_text=_("Au moins 12 caractères. Préférez une longue phrase unique."),
     )
     password_confirm = forms.CharField(
         label=_("Confirmer le mot de passe"),
         max_length=128,
+        strip=False,
         widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
     )
 
@@ -74,6 +76,7 @@ class LoginForm(forms.Form):
     password = forms.CharField(
         label=_("Mot de passe"),
         max_length=128,
+        strip=False,
         widget=forms.PasswordInput(attrs={"autocomplete": "current-password"}),
     )
 
@@ -413,6 +416,13 @@ class InvitationForm(forms.Form):
 class CurrentPasswordSaveMixin:
     """Never persist unrelated fields from a request's cached account snapshot."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for field in self.fields.values():
+            field.max_length = 128
+            field.widget.attrs["maxlength"] = 128
+            field.validators.append(MaxLengthValidator(128))
+
     def save(self, commit=True):
         if not commit:
             return super().save(commit=False)
@@ -439,20 +449,8 @@ class CurrentPasswordSaveMixin:
 
 
 class BoundedPasswordChangeForm(CurrentPasswordSaveMixin, PasswordChangeForm):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        for field in self.fields.values():
-            field.max_length = 128
-            field.widget.attrs["maxlength"] = 128
-            field.validators.append(MaxLengthValidator(128))
+    pass
 
 
 class BoundedSetPasswordForm(CurrentPasswordSaveMixin, SetPasswordForm):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        from django.core.validators import MaxLengthValidator
-
-        for field in self.fields.values():
-            field.max_length = 128
-            field.widget.attrs["maxlength"] = 128
-            field.validators.append(MaxLengthValidator(128))
+    pass

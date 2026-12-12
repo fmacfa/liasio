@@ -11,7 +11,9 @@ import zlib
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db.models.functions import Length
 from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.http import require_safe
@@ -138,11 +140,10 @@ def contrast_color(color):
     return "#000000" if luminance > 0.179 else "#ffffff"
 
 
-def response_for(request, item, kind, token=None):
-    if not item:
-        raise Http404
+def response_for(user_id, kind, token=None):
+    images = Branding.objects.filter(user_id=user_id)
     if kind in LIMITS:
-        data = getattr(item, f"{kind}_data")
+        data = images.values_list(f"{kind}_data", flat=True).first()
         if not data:
             raise Http404
         response = HttpResponse(bytes(data), content_type="image/png")
@@ -151,6 +152,11 @@ def response_for(request, item, kind, token=None):
         return response
     if kind != "style":
         raise Http404
+    item = get_object_or_404(
+        images.only("accent_color", "background_color").annotate(
+            background_size=Length("background_data")
+        )
+    )
     declarations = []
     for value, prop in (
         (item.accent_color, "--accent"),
@@ -160,7 +166,7 @@ def response_for(request, item, kind, token=None):
             declarations.append(f"{prop}:{value}")
     if re.fullmatch(r"#[0-9a-fA-F]{6}", item.accent_color):
         declarations.append(f"--accent-contrast:{contrast_color(item.accent_color)}")
-    if item.background_data:
+    if item.background_size:
         url = (
             reverse("share_brand_media", args=[token, "background"])
             if token
@@ -176,9 +182,7 @@ def response_for(request, item, kind, token=None):
 @login_required
 @require_safe
 def own(request, kind):
-    return response_for(
-        request, Branding.objects.filter(user=request.user).first(), kind
-    )
+    return response_for(request.user.pk, kind)
 
 
 @require_safe
@@ -190,10 +194,8 @@ def shared(request, token, kind):
     link = public_link(token)
     if (
         link.status_code != "active"
-        or not link.collection.owner.is_active
+        or not link.owner_active
         or not can_open(request, link)
     ):
         raise Http404
-    return response_for(
-        request, getattr(link.collection.owner, "branding", None), kind, token
-    )
+    return response_for(link.collection.owner_id, kind, token)

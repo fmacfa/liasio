@@ -16,32 +16,46 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
 
-from .models import Asset, Audit, Collection, Event, ShareLink, UploadSession, User
+from .models import Asset, Audit, Collection, ShareLink, UploadSession, User
+from .webhooks import record_link_events
 
 
-def revoke(collection_ids):
-    links = list(
-        ShareLink.objects.filter(
-            collection_id__in=collection_ids, revoked_at__isnull=True
+def revoke(owner, collection_ids):
+    """Process bounded groups while the caller holds the owner's lock."""
+    candidates = (
+        ShareLink.objects.select_for_update(of=("self",))
+        .filter(
+            collection__owner=owner,
+            collection_id__in=collection_ids,
+            revoked_at__isnull=True,
         )
+        .only("pk", "collection_id")
+        .order_by("pk")
     )
-    ShareLink.objects.filter(pk__in=[link.pk for link in links]).update(
-        revoked_at=timezone.now()
-    )
-    for link in links:
-        Event.objects.create(link=link, kind="revoked")
+    now = timezone.now()
+    remaining = candidates
+    while links := list(remaining[:500]):
+        ShareLink.objects.filter(pk__in=[link.pk for link in links]).update(
+            revoked_at=now
+        )
+        record_link_events(owner.pk, links, "revoked")
+        if len(links) < 500:
+            break
+        remaining = candidates.filter(pk__gt=links[-1].pk)
 
 
 def trash_collection(owner, collection_id):
     with transaction.atomic():
         user = User.objects.select_for_update().get(pk=owner.pk)
-        item = Collection.objects.select_for_update().get(pk=collection_id, owner=user)
+        item = get_object_or_404(
+            Collection.objects.select_for_update(), pk=collection_id, owner=user
+        )
         from .resumable import cancel_session
 
         for session in UploadSession.objects.filter(collection=item, state="pending"):
             cancel_session(user, session.pk)
         now = timezone.now()
-        revoke([item.pk])
+        revoke(user, [item.pk])
         Asset.objects.filter(collection=item).update(deleted_at=now)
         item.deleted_at = now
         item.save(update_fields=["deleted_at"])
@@ -65,7 +79,7 @@ def trash_assets(owner, identifiers):
                 _("Un fichier n’est plus disponible ou ne vous appartient pas.")
             )
         collection_ids = {a.collection_id for a in assets}
-        revoke(collection_ids)
+        revoke(user, collection_ids)
         now = timezone.now()
         Asset.objects.filter(pk__in=identifiers).update(deleted_at=now)
         Collection.objects.filter(pk__in=collection_ids).update(updated_at=now)
@@ -100,7 +114,7 @@ def restore(owner, kind, identifier):
                 deleted_at__isnull=False,
             )
             # Restoring changes a bundle: existing links stay revoked.
-            revoke([item.collection_id])
+            revoke(user, [item.collection_id])
             item.deleted_at = None
             item.save(update_fields=["deleted_at"])
             Collection.objects.filter(pk=item.collection_id).update(

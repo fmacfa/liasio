@@ -316,3 +316,7 @@ msgstr ""
 #: static/upload.js:189
 msgid "En attente"
 msgstr "Ausstehend"
+
+#: static/upload.js
+msgid "Un chemin ne peut pas être à la fois un fichier et un dossier."
+msgstr "Ein Pfad kann nicht gleichzeitig eine Datei und ein Ordner sein."

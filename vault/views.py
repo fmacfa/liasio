@@ -1,6 +1,5 @@
 from django.utils.translation import gettext_lazy as _
 import csv
-import io
 import json
 import logging
 import smtplib
@@ -19,7 +18,8 @@ from django.contrib.auth.views import PasswordResetConfirmView
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
+from django.db.models.functions import Length
 from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -60,7 +60,15 @@ from .models import (
 from .security import limited, rate_allowed, verify_capability
 from .mfa import begin_login, complete_login
 from .file_tree import file_tree, files_in_tree
-from .access import collections_for, collection_for, locked_collection, role_for
+from .access import (
+    collection_cards,
+    collections_for,
+    collection_for,
+    locked_collection,
+    related_count,
+    role_for,
+)
+from .link_lists import csv_text
 from .storage import (
     add_files,
     available_links,
@@ -297,13 +305,6 @@ def account(request):
 @login_required
 @require_GET
 def dashboard(request):
-    collections = (
-        collections_for(request.user)
-        .prefetch_related("files")
-        .select_related("owner")
-        .annotate(link_count=Count("links", distinct=True))
-        .order_by("-updated_at", "-pk")
-    )
     links = ShareLink.objects.filter(
         collection__in=collections_for(request.user, write=True)
     )
@@ -315,8 +316,8 @@ def dashboard(request):
         "dashboard.html",
         {
             "nav": "dashboard",
-            "collections": collections[:4],
-            "collection_count": collections.count(),
+            "collections": collection_cards(request.user)[:4],
+            "collection_count": collections_for(request.user).count(),
             "active_links": available_links(links).count(),
             "download_count": links.aggregate(total=Sum("downloads"))["total"] or 0,
             "opened_count": events.filter(kind="opened").count(),
@@ -329,13 +330,7 @@ def dashboard(request):
 @require_GET
 def collections(request):
     query = request.GET.get("q", "")[:120]
-    items = (
-        collections_for(request.user)
-        .prefetch_related("files")
-        .select_related("owner")
-        .annotate(link_count=Count("links", distinct=True))
-        .order_by("-updated_at", "-pk")
-    )
+    items = collection_cards(request.user)
     if query:
         items = items.filter(
             Q(title__icontains=query) | Q(description__icontains=query)
@@ -375,22 +370,24 @@ def collection_create(request):
 @require_GET
 def collection_detail(request, pk):
     item = get_object_or_404(
-        collections_for(request.user)
-        .prefetch_related("files", "links")
-        .select_related("owner"),
+        collections_for(request.user).prefetch_related("files").select_related("owner"),
         pk=pk,
     )
+    role = role_for(request.user, item)
+    can_manage = role in ("owner", "collaborator")
     return render(
         request,
         "collections/detail.html",
         {
             "nav": "collections",
             "collection": item,
+            "link_count": item.links.count() if can_manage else 0,
+            "recent_links": item.links.order_by("-created_at", "-pk")[:10]
+            if can_manage
+            else [],
             "file_tree": file_tree(item.files.all()),
-            "access_role": role_for(request.user, item),
-            "can_manage": collections_for(request.user, write=True)
-            .filter(pk=pk)
-            .exists(),
+            "access_role": role,
+            "can_manage": can_manage,
             "is_owner": item.owner_id == request.user.pk,
             "max_file_mb": settings.MAX_FILE_BYTES // 1024**2,
             "max_upload_mb": settings.MAX_UPLOAD_BYTES // 1024**2,
@@ -503,7 +500,7 @@ def collection_upload(request, pk):
             request,
             _("%(count)s fichier(s) ajouté(s) au dossier.") % {"count": len(uploads)},
         )
-    except (ValidationError, ValueError) as exc:
+    except (ValidationError, ValueError, RecursionError) as exc:
         messages.error(
             request,
             " ".join(exc.messages)
@@ -604,7 +601,9 @@ def links(request):
             collection__in=collections_for(request.user, write=True)
         )
         .select_related("collection")
-        .annotate(open_count=Count("events", filter=Q(events__kind="opened")))
+        .annotate(
+            open_count=related_count(Event.objects.filter(kind="opened"), "link_id")
+        )
         .order_by("-created_at", "-pk")
     )
     if query:
@@ -652,9 +651,13 @@ def link_revoke(request, pk):
 @login_required
 @require_GET
 def activity(request):
-    events = Event.objects.filter(
-        link__collection__in=collections_for(request.user, write=True)
-    ).select_related("link__collection")
+    events = (
+        Event.objects.filter(
+            link__collection__in=collections_for(request.user, write=True)
+        )
+        .select_related("link__collection")
+        .only("created_at", "kind", "link__label", "link__collection__title")
+    )
     link_id = request.GET.get("link", "")
     if link_id:
         try:
@@ -663,32 +666,22 @@ def activity(request):
             raise Http404 from None
     if request.GET.get("export") == "csv":
         # Cap a single export; the UI always uses pagination.
-        output = io.StringIO()
-        writer = csv.writer(output)
+        response = HttpResponse(content_type="text/csv; charset=utf-8")
+        response.write("\ufeff")
+        writer = csv.writer(response)
         writer.writerow(
             [_("Date (ISO 8601 UTC)"), _("Événement"), _("Lien"), _("Dossier")]
         )
 
-        def safe_csv(value):
-            value = str(value)
-            return (
-                "'" + value
-                if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r", "\n"))
-                else value
-            )
-
-        for event in events[:10000]:
+        for event in events[:10000].iterator(chunk_size=500):
             writer.writerow(
                 [
                     event.created_at.isoformat(),
                     event.get_kind_display(),
-                    safe_csv(event.link.label),
-                    safe_csv(event.link.collection.title),
+                    csv_text(event.link.label),
+                    csv_text(event.link.collection.title),
                 ]
             )
-        response = HttpResponse(
-            "\ufeff" + output.getvalue(), content_type="text/csv; charset=utf-8"
-        )
         response["Content-Disposition"] = 'attachment; filename="liasio-activity.csv"'
         return response
     page = Paginator(events, 30).get_page(request.GET.get("page"))
@@ -708,7 +701,7 @@ def activity(request):
 @login_required
 @require_http_methods(["GET", "POST"])
 def branding(request):
-    item, created = Branding.objects.get_or_create(
+    item, _created = Branding.objects.get_or_create(
         user=request.user, defaults={"name": request.user.display_name}
     )
     form = BrandingForm(
@@ -766,11 +759,12 @@ def storage(request):
         "page": page,
         "query": query,
         "sort": order,
-        "file_count": owned.count(),
+        "file_count": owned.count() if query else page.paginator.count,
         "collection_count": request.user.collections.count(),
-        "branding_bytes": getattr(request.user, "branding", None).image_bytes
-        if hasattr(request.user, "branding")
-        else 0,
+        "branding_bytes": Branding.objects.filter(user=request.user)
+        .values_list(Length("logo_data") + Length("background_data"), flat=True)
+        .first()
+        or 0,
         "remaining": max(
             0,
             request.user.quota_bytes
@@ -780,11 +774,12 @@ def storage(request):
     }
     if request.user.is_staff:
         disk = shutil.disk_usage(settings.MEDIA_ROOT)
+        totals = Asset.objects.aggregate(files=Count("*"), size=Sum("size", default=0))
         context.update(
             disk=disk,
             disk_percent=round(disk.used * 100 / disk.total),
-            server_file_count=Asset.objects.count(),
-            server_bytes=Asset.objects.aggregate(total=Sum("size"))["total"] or 0,
+            server_file_count=totals["files"],
+            server_bytes=totals["size"],
             storage_members=User.objects.order_by("-used_bytes"),
         )
     return render(request, "storage.html", context)
@@ -810,7 +805,7 @@ def storage_delete(request):
         raise Http404
     if request.POST.get("confirm") == "delete":
         try:
-            count, deleted_bytes = delete_assets(request.user, identifiers)
+            count, _deleted_bytes = delete_assets(request.user, identifiers)
         except ValidationError as exc:
             messages.error(request, " ".join(exc.messages))
         else:
@@ -942,9 +937,9 @@ def member_toggle(request, pk):
 def public_link(token):
     identifier = verify_capability("share", token)
     return get_object_or_404(
-        ShareLink.objects.select_related(
-            "collection__owner__branding"
-        ).prefetch_related("collection__files"),
+        ShareLink.objects.select_related("collection").annotate(
+            owner_active=F("collection__owner__is_active")
+        ),
         pk=identifier,
     )
 
@@ -965,7 +960,7 @@ def share(request, token):
     if limited(request, "share-page", 120, 60):
         return too_many(request)
     link = public_link(token)
-    if link.status_code != "active" or not link.collection.owner.is_active:
+    if link.status_code != "active" or not link.owner_active:
         return unavailable(request)
     if not can_open(request, link):
         from .recipients import gate
@@ -983,6 +978,12 @@ def share(request, token):
 
     tree = file_tree(files_for(link))
     shared_files = list(files_in_tree(tree))
+    branding = (
+        Branding.objects.filter(user_id=link.collection.owner_id)
+        .defer("logo_data", "background_data")
+        .annotate(logo_size=Length("logo_data"))
+        .first()
+    )
     return render(
         request,
         "share/page.html",
@@ -992,7 +993,7 @@ def share(request, token):
             "file_tree": tree,
             "share_files": shared_files,
             "share_size": sum(f.size for f in shared_files),
-            "branding": getattr(link.collection.owner, "branding", None),
+            "branding": branding,
             "token": token,
         },
     )
@@ -1002,7 +1003,7 @@ def share(request, token):
 @sensitive_post_parameters()
 def unlock(request, token):
     link = public_link(token)
-    if link.status_code != "active" or not link.collection.owner.is_active:
+    if link.status_code != "active" or not link.owner_active:
         return unavailable(request)
     if limited(request, "unlock", 20) or not rate_allowed(
         "unlock-link", str(link.pk), 50
@@ -1030,7 +1031,7 @@ def download(request, token):
     if limited(request, "download", 20, 900):
         return too_many(request)
     link = public_link(token)
-    if link.status_code != "active" or not link.collection.owner.is_active:
+    if link.status_code != "active" or not link.owner_active:
         return unavailable(request)
     if not can_open(request, link):
         from .recipients import gate

@@ -1,7 +1,11 @@
+import shutil
+from contextlib import suppress
+
+from django.conf import settings
 from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
-from vault.models import Asset, Audit, Invitation, User
+from vault.models import Asset, Audit, Invitation, UploadSession, User
 
 
 class Command(BaseCommand):
@@ -29,16 +33,17 @@ class Command(BaseCommand):
                 raise CommandError(
                     "Transfer responsibility for this account's team spaces before erasing it."
                 )
-            blobs = list(
+            assets = list(
                 Asset.all_objects.filter(collection__owner=user).values_list(
-                    "blob", flat=True
+                    "pk", "blob"
                 )
             )
-            asset_ids = list(
-                Asset.all_objects.filter(collection__owner=user).values_list(
+            staging = [
+                settings.UPLOAD_STAGING_ROOT / str(pk)
+                for pk in UploadSession.objects.filter(owner=user).values_list(
                     "pk", flat=True
                 )
-            )
+            ]
             Invitation.objects.filter(email__iexact=user.email).delete()
             Audit.objects.filter(actor=user).delete()
             from django.contrib.sessions.models import Session
@@ -47,12 +52,18 @@ class Command(BaseCommand):
                 if str(session.get_decoded().get("_auth_user_id", "")) == str(user.pk):
                     session.delete()
             user.delete()
-            transaction.on_commit(
-                lambda: [default_storage.delete(blob) for blob in blobs]
-            )
-            from vault.previews import cleanup_cache
 
-            transaction.on_commit(lambda: cleanup_cache(asset_ids))
+            def remove_files():
+                from vault.previews import cleanup_cache
+
+                for directory in staging:
+                    with suppress(FileNotFoundError):
+                        shutil.rmtree(directory)
+                for _, blob in assets:
+                    default_storage.delete(blob)
+                cleanup_cache([pk for pk, _ in assets])
+
+            transaction.on_commit(remove_files)
         self.stdout.write(
             "Account and files erased. Remember the retention policy for your backups."
         )

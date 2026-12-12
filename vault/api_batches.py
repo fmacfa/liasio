@@ -178,10 +178,7 @@ def conditions_form(values, collection=None):
 
 @api("links:write", ("POST",))
 def create(request, pk):
-    try:
-        data = json_body(request)
-    except RecursionError:
-        return error("invalid_request", "JSON nesting is too deep.", 400)
+    data = json_body(request)
     prepare_receipt(request)
     # Replays precede time-dependent validation, quotas and expensive hashing.
     # Do not keep an owner lock during password hashing: it also guards uploads.

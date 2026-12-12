@@ -18,6 +18,10 @@
 !static/*.js
 !static/*.css
 !static/*.svg
+!static/brand/
+!static/brand/*.svg
+!static/brand/*.png
+!static/brand/Manrope-OFL.txt
 !locale/
 !locale/**/
 !locale/**/*.po

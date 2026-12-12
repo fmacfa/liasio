@@ -256,9 +256,9 @@ def revoke_link(request, pk):
 
 @api("files:write", ("POST",))
 def upload_start(request, pk):
-    json_body(request)
+    data = json_body(request)
     prepare_receipt(request)
-    return resumable.start(request, pk)
+    return resumable.start(request, pk, data=data)
 
 
 @api("read")
@@ -283,8 +283,4 @@ def upload_finish(request, pk):
 
 @api("files:write", ("POST",))
 def upload_cancel(request, pk):
-    # cancel_session reacquires this same lock, as does key revocation.
-    with transaction.atomic():
-        user = User.objects.select_for_update().get(pk=request.user.pk)
-        authorize_current(request, user)
-        return resumable.cancel(request, pk)
+    return resumable.cancel(request, pk)

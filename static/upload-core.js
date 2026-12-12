@@ -2,13 +2,20 @@
 // Shared with the dependency-free Node tests. No file contents are retained here.
 ((root) => {
   const merge = (current, added) => {
-    const result = [...current], paths = new Set(current.map(item => item.path));
+    const result = [...current], paths = new Set(current.map(item => item.path.toLowerCase()));
     let duplicates = 0;
     for (const item of added) {
       const path = item.path.normalize("NFC");
-      if (paths.has(path)) { duplicates++; continue; }
-      if (result.length >= 100) throw new Error("limit");
-      paths.add(path); result.push({...item, path});
+      const key = path.toLowerCase();
+      if (paths.has(key)) { duplicates++; continue; }
+      if (result.length >= 100 || path.split("/").length > 20) throw new Error("limit");
+      paths.add(key); result.push({...item, path});
+    }
+    // Both picker and drop selections must be representable by the file tree.
+    for (const path of paths) {
+      for (let slash = path.indexOf("/"); slash !== -1; slash = path.indexOf("/", slash + 1)) {
+        if (paths.has(path.slice(0, slash))) throw new Error("path");
+      }
     }
     return {files: result, duplicates};
   };
@@ -43,7 +50,9 @@
     return {confirmed, sent, percent};
   };
   const validOffset = (value, size) => Number.isSafeInteger(value) && value >= 0 && value <= size;
-  const api = {merge, collect, progress, validOffset};
+  const validReply = (part, bytes, reply) => validOffset(reply.offset, part.size) &&
+    (reply.conflict || reply.offset === part.offset + bytes);
+  const api = {merge, collect, progress, validOffset, validReply};
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.LinkVaultUpload = api;
 })(globalThis);

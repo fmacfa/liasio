@@ -23,6 +23,7 @@ from vault.models import (
     Event,
     ShareLink,
     UploadSession,
+    Webhook,
 )
 from vault.storage import member_bundle
 from vault.team_access import set_access
@@ -152,12 +153,18 @@ class TeamAccessTests(IsolatedFiles, TestCase):
             "names": ["A", "B"],
             "conditions": {"max_downloads": 3, "expires_in_days": 30},
         }
+        owner_hook, member_hook = [
+            Webhook.objects.create(owner=account, events=["link.created"])
+            for account in (self.owner, self.member)
+        ]
         path = f"collections/{self.folder.pk}/link-batches/"
         created = self.post_api(path, data)
         self.assertEqual(created.status_code, 201, created.content)
         batch = created.json()
         self.assertEqual(self.post_api(path, data).json(), batch)
         self.assertEqual(ShareLink.objects.count(), 2)
+        self.assertEqual(owner_hook.deliveries.count(), 2)
+        self.assertFalse(member_hook.deliveries.exists())
         self.assertContains(self.client.get("/link-batches/"), "Team batch")
         for key in ["view_url", "api_url"]:
             page = self.client.get(
@@ -261,6 +268,8 @@ class TeamAccessTests(IsolatedFiles, TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             finished = self.post_api(f"uploads/{session['id']}/finish/", {})
         self.assertEqual(finished.status_code, 200, finished.content)
+        canceled = self.post_api(f"uploads/{session['id']}/cancel/", {})
+        self.assertEqual(canceled.json(), {"state": "complete"})
         self.owner.refresh_from_db()
         self.member.refresh_from_db()
         self.assertEqual(

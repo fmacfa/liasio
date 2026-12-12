@@ -5,13 +5,26 @@ from django.contrib.auth.hashers import make_password
 from django.contrib.staticfiles import finders
 from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import Client, TestCase, override_settings
+from django.template.loader import get_template
+from django.test import Client, SimpleTestCase, TestCase, override_settings
 from django.utils import timezone, translation
 from vault.models import Audit, Invitation, OperationalAlert, ShareLink, Event
 from vault.help import GUIDES
 from vault.security import capability
 from vault.storage import add_files
 from .test_security import IsolatedFiles
+
+
+class PackagedResourcesTests(SimpleTestCase):
+    """Run inside the built image as well as against the source tree."""
+
+    def test_password_recovery_and_brand_resources_are_packaged(self):
+        for name in ("account/reset_subject.txt", "account/reset_email.txt"):
+            with self.subTest(template=name):
+                get_template(name)
+        for name in ("brand/apple-touch-icon.png", "brand/liasio-logo.svg"):
+            with self.subTest(asset=name):
+                self.assertIsNotNone(finders.find(name))
 
 
 class LanguageTests(IsolatedFiles, TestCase):

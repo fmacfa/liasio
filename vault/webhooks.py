@@ -45,6 +45,13 @@ EVENTS = [
 ]
 MAX_ATTEMPTS = 6
 RETRY_SECONDS = [60, 300, 1800, 7200, 21600]
+MAX_PENDING = 1000
+LINK_EVENTS = {
+    "created": "link.created",
+    "revoked": "link.revoked",
+    "opened": "link.opened",
+    "download_started": "download.started",
+}
 
 
 def parse_destination(url):
@@ -184,14 +191,25 @@ def pause_hook(hook, *, error="endpoint_disabled"):
 
 
 def enqueue(owner_id, kind, data, *, only=None):
-    with transaction.atomic():
-        hooks = (
-            Webhook.objects.select_for_update(of=("self",))
-            .filter(owner_id=owner_id, active=True, owner__is_active=True)
-            .order_by("pk")
-        )
-        if only:
-            hooks = hooks.filter(pk=only)
+    enqueue_many(owner_id, kind, [data], only=only)
+
+
+@transaction.atomic
+def enqueue_many(owner_id, kind, entries, *, only=None):
+    """Lock subscriptions once. Each event has one ID across all its recipients."""
+    hooks = (
+        Webhook.objects.select_for_update(of=("self",))
+        .filter(owner_id=owner_id, active=True, owner__is_active=True)
+        .only("pk", "events")
+        .order_by("pk")
+    )
+    if only:
+        hooks = hooks.filter(pk=only)
+    subscribed = [h for h in hooks if kind == "webhook.test" or kind in h.events]
+    if not subscribed:
+        return
+    payloads = []
+    for data in entries:
         event_id = uuid.uuid4()
         payload = {
             "id": str(event_id),
@@ -199,18 +217,36 @@ def enqueue(owner_id, kind, data, *, only=None):
             "created_at": timezone.now().isoformat(),
             "data": data,
         }
-        for hook in hooks:
-            if kind not in hook.events and kind != "webhook.test":
-                continue
-            if hook.deliveries.filter(state="pending").count() >= 1000:
-                pause_hook(hook, error="queue_full")
-                Audit.objects.create(
-                    actor_id=owner_id, action="webhook_queue_full", target=str(hook.pk)
+        payloads.append((event_id, payload))
+    for hook in subscribed:
+        remaining = max(
+            0, MAX_PENDING - hook.deliveries.filter(state="pending").count()
+        )
+        WebhookDelivery.objects.bulk_create(
+            [
+                WebhookDelivery(
+                    webhook=hook, event_id=event_id, kind=kind, payload=payload
                 )
-                continue
-            WebhookDelivery.objects.create(
-                webhook=hook, event_id=event_id, kind=kind, payload=payload
+                for event_id, payload in payloads[:remaining]
+            ]
+        )
+        # Match sequential delivery: reaching the limit is allowed. The next
+        # event pauses the hook and cancels all pending rows, including this batch.
+        if len(payloads) > remaining:
+            pause_hook(hook, error="queue_full")
+            Audit.objects.create(
+                actor_id=owner_id, action="webhook_queue_full", target=str(hook.pk)
             )
+
+
+def link_payload(link):
+    return {"collection_id": str(link.collection_id), "link_id": str(link.pk)}
+
+
+def record_link_events(owner_id, links, kind):
+    """Caller holds the owner lock. bulk_create bypasses the post_save receiver."""
+    Event.objects.bulk_create([Event(link=link, kind=kind) for link in links])
+    enqueue_many(owner_id, LINK_EVENTS[kind], (link_payload(link) for link in links))
 
 
 @receiver(post_save, sender=Collection)
@@ -237,21 +273,9 @@ def files_uploaded(sender, instance, created, raw=False, **kwargs):
 def link_event(sender, instance, created, raw=False, **kwargs):
     if not created or raw:
         return
-    kind = {
-        "created": "link.created",
-        "revoked": "link.revoked",
-        "opened": "link.opened",
-        "download_started": "download.started",
-    }.get(instance.kind)
+    kind = LINK_EVENTS.get(instance.kind)
     if kind:
-        enqueue(
-            instance.link.collection.owner_id,
-            kind,
-            {
-                "collection_id": str(instance.link.collection_id),
-                "link_id": str(instance.link_id),
-            },
-        )
+        enqueue(instance.link.collection.owner_id, kind, link_payload(instance.link))
 
 
 def claim_delivery():

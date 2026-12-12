@@ -1,5 +1,6 @@
 """Small deterministic regressions for the hardening policy; no external I/O."""
 
+import hashlib
 import stat
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from django.http import Http404
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.utils import timezone
 
-from examples.upload import PrivateState, upload
+from examples.upload import APIError, PrivateState, upload
 from vault.mfa import cipher
 from vault.models import Audit, ServiceState, User, Webhook, WebhookDelivery
 from vault.trash import purge, restore, trash_assets, trash_collection
@@ -324,7 +325,7 @@ class PrivateClientStateTests(SimpleTestCase):
     def test_upload_uses_saved_ids_and_rejects_changed_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "file.txt"
+            source = root / "cafe\u0301.txt"
             source.write_bytes(b"hello")
             private = root / "state"
             private.mkdir(mode=0o700)
@@ -332,7 +333,11 @@ class PrivateClientStateTests(SimpleTestCase):
             class FixtureAPI:
                 origin = "https://example.com"
                 changed = False
-                calls = []
+                conflict = False
+                offset = 5
+
+                def __init__(self):
+                    self.calls = []
 
                 def request(self, path, data=None, key=None, headers=None):
                     self.calls.append(path)
@@ -350,7 +355,8 @@ class PrivateClientStateTests(SimpleTestCase):
                             "parts": [
                                 {
                                     "id": "part",
-                                    "path": "file.txt",
+                                    "path": "café.txt",
+                                    "fingerprint": hashlib.sha256(b"hello").hexdigest(),
                                     "size": 5,
                                     "offset": 0,
                                 }
@@ -358,7 +364,9 @@ class PrivateClientStateTests(SimpleTestCase):
                         }
                     if path.endswith("chunk/"):
                         assert data == b"hello"
-                        return {"offset": 5}
+                        if self.conflict:
+                            raise APIError(409, {"offset": self.offset})
+                        return {"offset": self.offset}
                     if path.endswith("links/"):
                         return {"id": "link"}
                     return {"id": "link", "url": "https://example.com/s/fixture/"}
@@ -369,6 +377,15 @@ class PrivateClientStateTests(SimpleTestCase):
             api.calls = []
             upload(api, source, "Fixture", state)
             self.assertEqual(api.calls, ["/api/v1/links/link/"])
+            for i, (conflict, offset) in enumerate(
+                ((False, 0), (False, 6), (True, -1), (True, True), (True, 0))
+            ):
+                api.conflict, api.offset = conflict, offset
+                api.calls = []
+                with self.assertRaisesMessage(ValueError, "offset"):
+                    upload(api, source, "Fixture", private / f"bad-{i}.json")
+                self.assertLessEqual(len(api.calls), 7)
+                self.assertFalse(any(path.endswith("finish/") for path in api.calls))
             api.changed = True
             with self.assertRaisesMessage(ValueError, "File changed"):
                 upload(api, source, "Fixture", private / "second.json")

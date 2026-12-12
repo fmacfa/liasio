@@ -16,6 +16,7 @@ import stat
 from pathlib import Path
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
@@ -40,7 +41,9 @@ class API:
     def __init__(self, origin, token):
         parsed = urlsplit(origin)
         if (
-            (
+            not parsed.hostname
+            or parsed.port == 0
+            or (
                 parsed.scheme != "https"
                 and not (
                     parsed.scheme == "http"
@@ -48,7 +51,7 @@ class API:
                 )
             )
             or parsed.path not in ("", "/")
-            or parsed.username
+            or parsed.username is not None
             or parsed.query
             or parsed.fragment
         ):
@@ -203,6 +206,10 @@ def _upload(
         raise ValueError("Symbolic links are not supported")
     if not title.strip() or len(title) > 120:
         raise ValueError("Choose a title of 1 to 120 characters")
+    if max_downloads is not None and not 1 <= max_downloads <= 100000:
+        raise ValueError("Choose a download limit between 1 and 100000")
+    if hours <= 0:
+        raise ValueError("Choose a positive lifetime in hours")
     root = source_path.resolve()
     if root.is_dir() and state_store.path.resolve().is_relative_to(root):
         raise ValueError("The state file must be outside the uploaded directory")
@@ -213,7 +220,7 @@ def _upload(
     if not 1 <= len(files) <= 100:
         raise ValueError("Select between 1 and 100 files")
     manifest = []
-    opened = []
+    opened = {}
     for path in files:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         handle = resources.enter_context(os.fdopen(descriptor, "rb"))
@@ -223,8 +230,12 @@ def _upload(
         checksum = hashlib.file_digest(handle, "sha256").hexdigest()
         if file_identity(handle) != identity:
             raise ValueError("File changed during upload")
-        opened.append((handle, identity))
         name = path.relative_to(root).as_posix() if root.is_dir() else path.name
+        # The server returns NFC paths, including for decomposed macOS filenames.
+        normalized = unicodedata.normalize("NFC", name)
+        if normalized in opened:
+            raise ValueError("Multiple files have the same normalized name")
+        opened[normalized] = (handle, identity, checksum)
         manifest.append({"path": name, "size": identity[2], "fingerprint": checksum})
     state = state_store.read()
     if state is not None:
@@ -233,14 +244,16 @@ def _upload(
                 "Files or server changed. Use a new state file for a new operation."
             )
     else:
+        try:
+            expiry = datetime.now(timezone.utc) + timedelta(hours=hours)
+        except OverflowError:
+            raise ValueError("The requested lifetime is too long") from None
         state = {
             "run": uuid.uuid4().hex,
             "origin": api.origin,
             "files": manifest,
             "title": title,
-            "expires_at": (
-                datetime.now(timezone.utc) + timedelta(hours=hours)
-            ).isoformat(),
+            "expires_at": expiry.isoformat(),
             "previews": previews,
             "max_downloads": max_downloads,
         }
@@ -268,26 +281,37 @@ def _upload(
         save()
     if not state.get("complete"):
         session = api.request(f"/api/v1/uploads/{state['upload']}/status/")
+        if session["id"] != state["upload"]:
+            raise ValueError("Server returned a different upload session")
         if session["state"] == "pending":
-            for part in session["parts"]:
-                handle, identity = opened[
-                    next(
-                        i
-                        for i, entry in enumerate(manifest)
-                        if entry["path"] == part["path"]
-                    )
-                ]
+            parts = session["parts"]
+            if len(parts) != len(opened) or {p["path"] for p in parts} != opened.keys():
+                raise ValueError("Server returned a different file list")
+            if type(session["chunk_bytes"]) is not int or session["chunk_bytes"] < 1:
+                raise ValueError("Server returned an invalid chunk size")
+            for part in parts:
+                handle, identity, checksum = opened[part["path"]]
                 if (
-                    part["size"] != identity[2]
+                    part.get("fingerprint") != checksum
+                    or type(part["size"]) is not int
+                    or part["size"] != identity[2]
+                    or type(part["offset"]) is not int
                     or not 0 <= part["offset"] <= identity[2]
                 ):
-                    raise ValueError("Server returned an invalid file size or offset")
+                    raise ValueError(
+                        "Server returned an invalid file fingerprint, size or offset"
+                    )
+                conflicts = 0
                 while part["offset"] < part["size"]:
                     if file_identity(handle) != identity:
                         raise ValueError("File changed during upload")
                     handle.seek(part["offset"])
                     block = handle.read(
-                        min(session["chunk_bytes"], part["size"] - part["offset"])
+                        min(
+                            session["chunk_bytes"],
+                            part["size"] - part["offset"],
+                            4 * 1024**2,
+                        )
                     )
                     if not block:
                         raise ValueError("File changed during upload")
@@ -301,10 +325,22 @@ def _upload(
                                 "Upload-Checksum": hashlib.sha256(block).hexdigest(),
                             },
                         )
+                        if result.get("offset") != part["offset"] + len(block):
+                            raise ValueError("Server acknowledged an unexpected offset")
                     except APIError as exc:
                         if exc.status != 409 or "offset" not in exc.data:
                             raise
+                        conflicts += 1
+                        if conflicts > 3:
+                            raise ValueError(
+                                "Too many offset conflicts. Resume with the same state file."
+                            ) from None
                         result = exc.data
+                    if (
+                        type(result["offset"]) is not int
+                        or not 0 <= result["offset"] <= part["size"]
+                    ):
+                        raise ValueError("Server returned an invalid upload offset")
                     part["offset"] = result["offset"]
                     print(
                         f"{part['path']}: {part['offset']}/{part['size']} bytes",
@@ -314,7 +350,9 @@ def _upload(
             raise ValueError(
                 "Upload expired or canceled. Start a new operation with a new state file."
             )
-        if any(file_identity(handle) != identity for handle, identity in opened):
+        if any(
+            file_identity(handle) != identity for handle, identity, _ in opened.values()
+        ):
             raise ValueError("File changed during upload")
         api.request(f"/api/v1/uploads/{session['id']}/finish/", {})
         state["complete"] = True

@@ -23,7 +23,7 @@ from scripts.preview_runtime import MAX_OUTPUT, MAX_SOURCE, render
 from .capacity import CapacityUnavailable, reserve_temporary
 from .access import collections_for, locked_collection
 from .models import Audit, ShareLink
-from .security import limited, rate_allowed, verify_capability
+from .security import limited, rate_allowed
 
 CACHE_BYTES = 256 * 1024**2
 CACHE_ENTRIES = 256
@@ -208,17 +208,10 @@ def derivative(asset):
 
 
 def authorized_asset(request, token, asset_id):
-    from .views import can_open
+    from .views import can_open, public_link
 
-    link = get_object_or_404(
-        ShareLink.objects.select_related("collection__owner"),
-        pk=verify_capability("share", token),
-    )
-    if (
-        not link.allow_previews
-        or link.status_code != "active"
-        or not link.collection.owner.is_active
-    ):
+    link = public_link(token)
+    if not link.allow_previews or link.status_code != "active" or not link.owner_active:
         raise Http404
     if not can_open(request, link):
         raise Http404

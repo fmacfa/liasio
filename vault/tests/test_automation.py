@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import secrets
 from datetime import timedelta
 from unittest.mock import patch, MagicMock
 
+from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.test import Client, TestCase, SimpleTestCase
 from django.utils import timezone
@@ -123,6 +125,50 @@ class AutomationTests(IsolatedFiles, TestCase):
         self.user.save()
         self.assertEqual(self.get("collections/").status_code, 401)
 
+    def test_backup_verification_covers_webhooks_and_receipts_without_mfa(self):
+        hook = self.hook()
+        self.assertEqual(
+            self.post("collections/create/", {"title": "Project"}).status_code, 201
+        )
+        call_command("verify_storage", stdout=io.StringIO())
+        with self.settings(MFA_ENCRYPTION_KEY="", SECRET_KEY="other-key" * 10):
+            with self.assertRaisesMessage(CommandError, "Cannot decrypt") as caught:
+                call_command("verify_storage", stdout=io.StringIO())
+        self.assertIn("API receipt", str(caught.exception))
+        self.assertIn(f"webhook {hook.pk}", str(caught.exception))
+        self.assertNotIn(hook.secret, str(caught.exception))
+        self.assertNotIn(hook.destination, str(caught.exception))
+
+    def test_invalidated_keys_do_not_exhaust_the_active_key_limit(self):
+        for _ in range(9):
+            self.key_for(self.user)
+        new_password = f" {PASSWORD} "
+        self.user.set_password(new_password)
+        self.user.save(update_fields=["password"])
+        self.client.force_login(self.user)
+        response = self.client.post(
+            "/automations/",
+            {
+                "action": "token",
+                "name": "Replacement",
+                "scopes": ["read"],
+                "days": 30,
+                "password": new_password,
+            },
+        )
+        self.assertTrue(response.context["secret"].startswith("lv_"))
+        self.assertEqual(self.get("collections/").status_code, 401)
+
+    def test_stale_mfa_cookie_does_not_redirect_bearer_requests(self):
+        self.client.force_login(self.other)
+        session = self.client.session
+        session["mfa_version"] = "stale"
+        session.save()
+        self.collection(self.other)
+        self.assertEqual(self.get("collections/").json()["results"], [])
+        self.assertEqual(self.client.get("/api/v1/collections/").status_code, 401)
+        self.assertRedirects(self.client.get("/"), "/login/")
+
     def test_suspend_reactivate_does_not_resurrect_keys_or_webhooks(self):
         admin = self.account("admin@example.com", admin=True)
         hook = self.hook()
@@ -193,6 +239,11 @@ class AutomationTests(IsolatedFiles, TestCase):
         for _attempt in range(2):
             finish = self.post(f"uploads/{upload['id']}/finish/", {})
             self.assertEqual(finish.status_code, 200, finish.content)
+        canceled = self.post(f"uploads/{upload['id']}/cancel/", {})
+        self.assertEqual(canceled.json(), {"state": "complete"})
+        self.assertEqual(
+            self.get(f"uploads/{upload['id']}/status/").json()["state"], "complete"
+        )
         data = {"label": "Recipient", "max_downloads": 1, "allow_previews": True}
         created = self.post(
             f"collections/{folder}/links/", data, key="link-request-001"
@@ -214,6 +265,26 @@ class AutomationTests(IsolatedFiles, TestCase):
         self.assertNotIn(
             link.public_url, APIReceipt.objects.filter(token=self.key).last().response
         )
+
+    def test_excessive_json_nesting_is_a_client_error_for_all_creation_routes(self):
+        folder = self.collection(self.user)
+        for path in (
+            "collections/create/",
+            f"collections/{folder.pk}/links/",
+            f"collections/{folder.pk}/uploads/start/",
+            f"collections/{folder.pk}/link-batches/",
+        ):
+            with self.subTest(path=path):
+                result = self.client.post(
+                    "/api/v1/" + path,
+                    b"[" * 20000 + b"]" * 20000,
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION="Bearer " + self.raw,
+                    HTTP_IDEMPOTENCY_KEY="nested-1234",
+                )
+                self.assertEqual(result.status_code, 400)
+                self.assertEqual(result.json()["error"]["code"], "invalid_request")
+        self.assertFalse(APIReceipt.objects.exists())
 
     def test_ingestion_rejects_traversal_quota_wrong_checksum_and_active_link_mutation(
         self,
@@ -457,7 +528,8 @@ class DestinationTests(SimpleTestCase):
 
 class ReceiverVerificationTests(SimpleTestCase):
     def test_signature_timestamp_and_tampering(self):
-        import hmac, uuid
+        import hmac
+        import uuid
         from examples.verify_webhook import verify
 
         body = json.dumps(

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.2 — 2026-12-12
+
+- Group link and webhook writes for batches and revocations. Reduce queries on folder, link and activity pages. Load shared branding images on demand.
+- Update Django to 5.2.20 and the development dependency filelock to 4.5.1.
+- Preserve spaces in passwords and exclude invalidated API keys from the active key limit. Apply rate limits atomically.
+- Check upload acknowledgements and file paths in the browser and Python client. Canceling an already finalized upload now returns its complete state.
+- Stop a backup if Compose cannot list running services. Check upload manifests, webhook secrets and API receipts during restore verification. Remove staged uploads after account erasure commits.
+- Keep existing links, team access, file versions and API v1 compatibility. No database migration is required when upgrading from 0.5.1.
+
 ## 0.5.1 — 2026-11-20
 
 - Administrators can check official GitHub releases from My links or Operations, queue a verified installation and opt in to nightly patch updates on a managed Docker host.
