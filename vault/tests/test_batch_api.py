@@ -564,16 +564,12 @@ class BatchAPITests(IsolatedFiles, TestCase):
             secret=cipher().encrypt(b"test").decode(),
             events=["link.created"],
         )
-        original = Event.objects.create
-        calls = []
 
         def fail(*args, **kwargs):
-            calls.append(1)
-            if len(calls) == 2:
-                raise RuntimeError("simulated failure")
-            return original(*args, **kwargs)
+            self.assertEqual(hook.deliveries.count(), 2)
+            raise RuntimeError("simulated failure")
 
-        with patch("vault.batches.Event.objects.create", side_effect=fail):
+        with patch.object(Audit.objects, "bulk_create", side_effect=fail):
             with self.assertRaises(RuntimeError):
                 self.post()
         for model in (LinkBatch, ShareLink, LinkBatchItem, APIReceipt, WebhookDelivery):

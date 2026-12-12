@@ -10,6 +10,7 @@ from functools import wraps
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.http import Http404, JsonResponse
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_variables
@@ -45,7 +46,7 @@ def valid(token, user):
 def authorize_current(request, user):
     """Recheck after acquiring the owner lock, shared with token revocation."""
     if getattr(request, "api_token", None):
-        token = APIToken.objects.get(pk=request.api_token.pk)
+        token = get_object_or_404(APIToken, pk=request.api_token.pk, owner=user)
         if not valid(token, user):
             raise Http404
 
@@ -139,7 +140,10 @@ def api(scope, methods=("GET",)):
 def json_body(request):
     if request.content_type != "application/json":
         raise ValidationError(_("Utilisez le type application/json."))
-    value = json.loads(request.body)
+    try:
+        value = json.loads(request.body)
+    except RecursionError:
+        raise ValueError("JSON nesting is too deep") from None
     if not isinstance(value, dict):
         raise ValidationError(_("Un objet JSON est requis."))
     return value

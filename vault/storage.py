@@ -20,6 +20,15 @@ from .models import Asset, Audit, Event, ShareLink, UploadPart, User
 from .capacity import LeasedFile, reserve_temporary
 from .access import collection_for, locked_collection
 
+RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(10)),
+    *(f"LPT{i}" for i in range(10)),
+}
+
 
 def safe_path(value):
     value = unicodedata.normalize("NFC", value)
@@ -43,14 +52,7 @@ def safe_path(value):
             raise ValidationError(
                 _("Un nom de fichier contient des caractères non autorisés.")
             )
-        if part.split(".")[0].upper() in {
-            "CON",
-            "PRN",
-            "AUX",
-            "NUL",
-            *(f"COM{i}" for i in range(10)),
-            *(f"LPT{i}" for i in range(10)),
-        }:
+        if part.partition(".")[0].upper() in RESERVED_NAMES:
             raise ValidationError(_("Nom de fichier réservé."))
     extension = PurePosixPath(value).suffix.lower().lstrip(".")
     if extension not in settings.ALLOWED_EXTENSIONS:
@@ -59,6 +61,18 @@ def safe_path(value):
             % {"extension": extension or _("sans extension")}
         )
     return value
+
+
+def validate_path_tree(paths):
+    """Check normalized, case-folded names across stored, pending and new files."""
+    for path in paths:
+        parent = path.rpartition("/")[0]
+        while parent:
+            if parent in paths:
+                raise ValidationError(
+                    _("Un chemin ne peut pas être à la fois un fichier et un dossier.")
+                )
+            parent = parent.rpartition("/")[0]
 
 
 def scan(upload):
@@ -229,15 +243,8 @@ def add_files(
                         "Terminez ou annulez les envois reprenables avant un import classique."
                     )
                 )
-            all_paths = existing | {p.casefold() for p in normalized}
-            if any(
-                "/".join(path.split("/")[:i]) in all_paths
-                for path in all_paths
-                for i in range(1, len(path.split("/")))
-            ):
-                raise ValidationError(
-                    _("Un chemin ne peut pas être à la fois un fichier et un dossier.")
-                )
+            validate_path_tree(existing | {p.casefold() for p in normalized})
+            assets = []
             for upload, path, scanned, digest in checked:
                 if path.casefold() in replacement_paths:
                     Asset.all_objects.filter(pk=by_path[path.casefold()].pk).update(
@@ -245,14 +252,17 @@ def add_files(
                     )
                 name = default_storage.save(f"{user.pk}/{uuid.uuid4().hex}", upload)
                 written.append(name)
-                Asset.objects.create(
-                    collection=collection,
-                    path=path,
-                    blob=name,
-                    size=upload.size,
-                    sha256=digest,
-                    scanned=scanned,
+                assets.append(
+                    Asset(
+                        collection=collection,
+                        path=path,
+                        blob=name,
+                        size=upload.size,
+                        sha256=digest,
+                        scanned=scanned,
+                    )
                 )
+            Asset.objects.bulk_create(assets)
             User.objects.filter(pk=user.pk).update(
                 used_bytes=F("used_bytes") + size,
                 reserved_bytes=F("reserved_bytes") - reservation,

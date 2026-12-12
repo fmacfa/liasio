@@ -15,7 +15,7 @@ from django.core.exceptions import ValidationError
 from django.core.files import File
 from django.db import transaction
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
@@ -25,7 +25,7 @@ from .access import collections_for, collection_for, locked_collection
 from .models import Asset, Audit, UploadPart, UploadSession, User
 from .capacity import capacity_lock, check_capacity
 from .security import limited
-from .storage import add_files, safe_path
+from .storage import add_files, safe_path, validate_path_tree
 
 
 def json_errors(view):
@@ -33,7 +33,13 @@ def json_errors(view):
     def wrapped(*args, **kwargs):
         try:
             return view(*args, **kwargs)
-        except (ValidationError, ValueError, TypeError, KeyError) as exc:
+        except (
+            ValidationError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RecursionError,
+        ) as exc:
             return JsonResponse(
                 {
                     "error": " ".join(exc.messages)
@@ -119,12 +125,13 @@ def capacity_needed(size):
 @login_required
 @require_POST
 @json_errors
-def start(request, pk):
+def start(request, pk, *, data=None):
     if limited(request, "upload-start", 30, 3600):
         return JsonResponse(
             {"error": _("Trop d’envois. Réessayez plus tard.")}, status=429
         )
-    data = json.loads(request.body)
+    if data is None:
+        data = json.loads(request.body)
     if not isinstance(data, dict):
         raise ValidationError(_("Envoi invalide."))
     replace_files = data.get("replace_existing", False)
@@ -209,7 +216,8 @@ def start(request, pk):
         all_paths = [p.casefold() for p, _ in existing + pending] + [
             p.casefold() for p, _, _ in normalized
         ]
-        if len(set(all_paths)) != len(all_paths) or len(all_paths) > 100:
+        path_set = set(all_paths)
+        if len(path_set) != len(all_paths) or len(all_paths) > 100:
             raise ValidationError(
                 _(
                     "Chemin déjà présent (corbeille comprise) ou limite de 100 fichiers atteinte."
@@ -217,15 +225,7 @@ def start(request, pk):
             )
         if sum(s for _, s in existing + pending) + total > settings.MAX_UPLOAD_BYTES:
             raise ValidationError(_("La taille maximale du dossier est atteinte."))
-        path_set = set(all_paths)
-        if any(
-            "/".join(p.split("/")[:i]) in path_set
-            for p in all_paths
-            for i in range(1, len(p.split("/")))
-        ):
-            raise ValidationError(
-                _("Un chemin ne peut pas être à la fois un fichier et un dossier.")
-            )
+        validate_path_tree(path_set)
         capacity_needed(total)
         session = UploadSession.objects.create(
             owner=user,
@@ -273,7 +273,9 @@ def pending(request, pk):
                     collection=collection,
                     state="pending",
                     expires_at__gt=timezone.now(),
-                ).order_by("created_at")
+                )
+                .prefetch_related("parts")
+                .order_by("created_at", "pk")
             ]
         }
     )
@@ -346,7 +348,7 @@ def chunk(request, pk, part_id):
 
 def cancel_session(owner, pk, *, actor=None):
     with transaction.atomic():
-        user = User.objects.select_for_update().get(pk=owner.pk)
+        user = get_object_or_404(User.objects.select_for_update(), pk=owner.pk)
         session = get_object_or_404(UploadSession, pk=pk, owner=user)
         if session.state == "pending":
             user.reserved_bytes = max(0, user.reserved_bytes - session.size)
@@ -361,6 +363,7 @@ def cancel_session(owner, pk, *, actor=None):
                 settings.UPLOAD_STAGING_ROOT / str(pk), ignore_errors=True
             )
         )
+        return session.state
 
 
 @login_required
@@ -369,8 +372,8 @@ def cancel_session(owner, pk, *, actor=None):
 def cancel(request, pk):
     with transaction.atomic():
         _session, owner = locked_session(request, pk)
-        cancel_session(owner, pk, actor=request.user)
-    return JsonResponse({"state": "canceled"})
+        state = cancel_session(owner, pk, actor=request.user)
+    return JsonResponse({"state": state})
 
 
 @login_required
@@ -440,11 +443,17 @@ def cleanup_expired():
         .select_related("owner")
         .iterator()
     ):
-        cancel_session(session.owner, session.pk)
+        try:
+            cancel_session(session.owner, session.pk)
+        except Http404:
+            continue  # Another sweep or account deletion already removed it.
         session.delete()
     # Failed starts and erased accounts may leave directories behind.
     known = {str(pk) for pk in UploadSession.objects.values_list("pk", flat=True)}
     for path in settings.UPLOAD_STAGING_ROOT.iterdir():
         if path.is_dir() and not path.is_symlink() and path.name not in known:
-            if path.stat().st_mtime < timezone.now().timestamp() - 86400:
-                shutil.rmtree(path)
+            try:
+                if path.stat().st_mtime < timezone.now().timestamp() - 86400:
+                    shutil.rmtree(path)
+            except FileNotFoundError:
+                continue

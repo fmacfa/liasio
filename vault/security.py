@@ -87,9 +87,10 @@ def rate_allowed(scope, identity, limit, seconds=900):
         key=key,
         defaults={"expires_at": timezone.now() + timedelta(seconds=seconds * 2)},
     )
-    # Atomic increment across workers. Racing readers may conservatively reject.
-    RateBucket.objects.filter(pk=key).update(hits=F("hits") + 1)
-    return RateBucket.objects.get(pk=key).hits <= limit
+    # Competing workers claim a slot in the same statement that tests the limit.
+    return bool(
+        RateBucket.objects.filter(pk=key, hits__lt=limit).update(hits=F("hits") + 1)
+    )
 
 
 def limited(request, scope, limit=20, seconds=900):

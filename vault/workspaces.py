@@ -5,13 +5,13 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Q, Sum
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.http import require_http_methods
 
-from .access import collections_for, lock_accounts, lock_workspace
+from .access import collection_cards, collections_for, lock_accounts, lock_workspace
 from .models import (
     Asset,
     Audit,
@@ -354,11 +354,7 @@ def detail(request, pk):
             "is_owner": is_owner,
             "members": workspace.members.select_related("user"),
             "groups": workspace.groups.prefetch_related("members"),
-            "collections": collections_for(request.user)
-            .filter(workspace=workspace)
-            .annotate(link_count=Count("links", distinct=True))
-            .prefetch_related("files")
-            .select_related("owner"),
+            "collections": collection_cards(request.user).filter(workspace=workspace),
             "member_form": member_form,
             "settings_form": settings_form,
         },

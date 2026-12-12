@@ -9,7 +9,7 @@ This release includes the changes made on `main` after 0.4.0. The registry is no
 1. Record the running commit/image digest and Compose project name. Preserve the original `.env`, `SECRET_KEY` and `MFA_ENCRYPTION_KEY`; changing keys invalidates capabilities or prevents decryption.
 2. Run `scripts/backup-and-verify.sh` with the current release. Keep its database, file archive and checksums together, plus a secure copy of `.env`. Validate the restore before continuing.
 3. Stop **all writers**: `docker compose stop -t 330 app maintenance webhooks mail` (omit `mail` when the previous Compose file does not define it).
-4. Check out the verified `v0.5.0` sources and use its Compose file. Set `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.0`, preferably the immutable reference in the release's `IMAGE-DIGEST.txt` after verifying its attestation.
+4. Check out the verified `v0.5.2` sources and use its Compose file. Set `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.2`, preferably the immutable reference in the release's `IMAGE-DIGEST.txt` after verifying its attestation.
 5. Pull the same image for every application service: `docker compose pull app maintenance preview webhooks mail`.
 6. Run `docker compose run --rm --no-deps app python manage.py migrate --noinput`, then `docker compose run --rm --no-deps app python manage.py collectstatic --noinput`.
 7. Start `docker compose up -d --no-build`. Check `docker compose ps`, `check --deploy`, Operations, the mail/webhook heartbeats, a test login, an old recipient URL, a resumed upload and a new link.

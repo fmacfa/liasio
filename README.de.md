@@ -145,7 +145,7 @@ Caddy beschafft und erneuert das TLS-Zertifikat. Lesen Sie vor einer anderen Rev
 
 GitHub Actions veröffentlicht versionierte Images mit Software-Stückliste (SBOM) und Herkunftsnachweis. Releases enthalten außerdem ein komprimiertes Dockerarchiv für Offlineinstallationen. Siehe [Releases](https://github.com/fmacfa/liasio/releases) und [Änderungsprotokoll](CHANGELOG.md).
 
-Setzen Sie `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.0` in `.env`, um das Registryimage zu verwenden. Führen Sie dann `docker compose pull app maintenance preview webhooks mail` und `docker compose up -d --no-build` aus. Für Quellcode-Builds behalten Sie den Standard bei und verwenden `--build`.
+Setzen Sie `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.2` in `.env`, um das Registryimage zu verwenden. Führen Sie dann `docker compose pull app maintenance preview webhooks mail` und `docker compose up -d --no-build` aus. Für Quellcode-Builds behalten Sie den Standard bei und verwenden `--build`.
 
 Bewahren Sie vor einem Update von 0.1 die ursprünglichen Schlüssel auf und erstellen Sie eine vollständige Sicherung. Lesen Sie die [Update- und Zuverlässigkeitsanleitung](docs/RELIABILITY.md), einschließlich MFA-Schlüsseln, Papierkorbkontingenten, Überwachung und Wiederherstellungsprüfung.
 

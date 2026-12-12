@@ -40,7 +40,7 @@
     xhr.upload.onprogress = event => { if (event.lengthComputable) onProgress(Math.min(event.loaded, block.size)); };
     xhr.onload = () => {
       const data = xhr.response;
-      if ((xhr.status >= 200 && xhr.status < 300 || xhr.status === 409) && data && Number.isSafeInteger(data.offset)) resolve(data);
+      if ((xhr.status >= 200 && xhr.status < 300 || xhr.status === 409) && data && Number.isSafeInteger(data.offset)) resolve({offset: data.offset, conflict: xhr.status === 409});
       else reject(new Error(data?.error || gettext("Envoi refusé. Reconnectez-vous si votre session a expiré.")));
     };
     xhr.onerror = xhr.ontimeout = () => reject(new TypeError("network"));
@@ -111,7 +111,11 @@
     const result = core.merge(files, added); files = result.files; render();
     if (result.duplicates) summary.textContent += " · " + gettext("Chemins déjà sélectionnés conservés, sans remplacement.");
   };
-  const selectionError = error => { summary.textContent = error.message === "limit" ? gettext("Maximum : 100 fichiers et 20 niveaux de dossiers par sélection.") : gettext("Impossible de lire cette sélection. Utilisez les boutons d’ajout."); };
+  const selectionError = error => {
+    if (error.message === "path") summary.textContent = gettext("Un chemin ne peut pas être à la fois un fichier et un dossier.");
+    else if (error.message === "limit") summary.textContent = gettext("Maximum : 100 fichiers et 20 niveaux de dossiers par sélection.");
+    else summary.textContent = gettext("Impossible de lire cette sélection. Utilisez les boutons d’ajout.");
+  };
   const picker = input => {
     if (busy || selecting) return;
     try { choose(Array.from(input.files, file => ({file, path: file.webkitRelativePath || file.name})).filter(item => !item.path.split("/").some(name => name.startsWith(".")))); }
@@ -154,7 +158,11 @@
       }
       if (paused) throw new Error(gettext("Envoi en pause. Cliquez sur Importer pour reprendre pendant les prochaines 24 h."));
       const replaceExisting = Boolean(form.elements.replace_existing?.checked);
-      let session = sessions.find(s => Boolean(s.replace_existing) === replaceExisting && s.parts.length === manifest.length && s.parts.every(p => manifest.some(f => f.path === p.path && f.size === p.size && f.fingerprint === p.fingerprint)));
+      const byPath = new Map(manifest.map((item, index) => [item.path, {...item, file: files[index].file}]));
+      let session = sessions.find(s => Boolean(s.replace_existing) === replaceExisting && s.parts.length === manifest.length && s.parts.every(part => {
+        const local = byPath.get(part.path);
+        return local && local.size === part.size && local.fingerprint === part.fingerprint;
+      }));
       if (!session) session = await api(form.dataset.startUrl, JSON.stringify({files: manifest, replace_existing: replaceExisting}));
       const total = files.reduce((n, item) => n + item.file.size, 0);
       const baseline = core.progress(session.parts, total).confirmed, started = performance.now();
@@ -169,7 +177,7 @@
       };
       update();
       for (const part of session.parts) {
-        const file = files.find(item => item.path === part.path).file;
+        const {file} = byPath.get(part.path);
         let conflicts = 0;
         while (part.offset < part.size) {
           if (paused) throw new Error(gettext("Envoi en pause. Cliquez sur Importer pour reprendre pendant les prochaines 24 h."));
@@ -179,7 +187,7 @@
           if (paused) continue;
           const result = await blockRequest(`${sessionBase}${session.id}/parts/${part.id}/chunk/`, block, part.offset, checksum, update);
           xhr = null;
-          if (!core.validOffset(result.offset, part.size) || result.error && ++conflicts > 3) throw new Error(gettext("Position du transfert invalide. Rechargez la page pour reprendre."));
+          if (!core.validReply(part, block.size, result) || (result.conflict && ++conflicts > 3)) throw new Error(gettext("Position du transfert invalide. Rechargez la page pour reprendre."));
           part.offset = result.offset; update();
         }
       }

@@ -232,7 +232,7 @@ LOGGING = {
 }
 
 # Reliability and account protection (v0.2).
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 MFA_ENCRYPTION_KEY = os.environ.get("MFA_ENCRYPTION_KEY", "")
 OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "").strip()
 OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")

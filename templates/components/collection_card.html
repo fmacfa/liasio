@@ -8,7 +8,7 @@
   {% if item.owner_id != user.pk %}<span class="badge">{% blocktranslate with name=item.owner.display_name %}Partagé par {{ name }}{% endblocktranslate %}</span>{% endif %}
   <p>{{ item.description|default:_('Votre prochain partage commence ici.')|truncatechars:86 }}</p>
   <div class="card-meta">
-    <span>{% blocktranslate count count=item.files.count %}{{ count }} fichier{% plural %}{{ count }} fichiers{% endblocktranslate %} · {{ item.total_bytes|filesizeformat }}</span>
+    <span>{% blocktranslate count count=item.file_count %}{{ count }} fichier{% plural %}{{ count }} fichiers{% endblocktranslate %} · {{ item.file_bytes|filesizeformat }}</span>
     <span>{% blocktranslate count count=item.link_count %}{{ count }} lien{% plural %}{{ count }} liens{% endblocktranslate %}</span>
   </div>
   <div class="card-bottom">{% translate "Modifié le" %} {{ item.updated_at|date:"DATE_FORMAT" }}</div>

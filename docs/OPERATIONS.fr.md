@@ -55,7 +55,7 @@ La version 0.5 propose aussi les [sauvegardes chiffrées hors serveur](OFFSITE_B
 
 Les sauvegardes doivent contenir **la base PostgreSQL**, **le volume de fichiers** et une copie séparée et chiffrée de **`.env`**. Conservez la même version du code/commit. Ne placez jamais les sauvegardes dans le dépôt.
 
-Le script ci-dessous arrête les écritures applicatives, la maintenance et les travailleurs webhooks/e-mails pendant l’export puis les relance, y compris si une commande échoue :
+Le script vérifie quels services sont actifs avant de créer la sauvegarde. Si cette vérification échoue, il s’arrête. Pendant l’export, il suspend l’application, la maintenance, les webhooks et les e-mails, puis relance les services précédemment actifs, même en cas d’erreur.
 
 ```sh
 scripts/backup-and-verify.sh

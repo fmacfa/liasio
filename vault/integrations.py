@@ -36,6 +36,7 @@ class ConfirmForm(forms.Form):
     password = forms.CharField(
         label=_("Mot de passe actuel"),
         max_length=128,
+        strip=False,
         widget=forms.PasswordInput(attrs={"autocomplete": "current-password"}),
     )
     code = forms.CharField(
@@ -160,6 +161,7 @@ def index(request):
                         if (
                             APIToken.objects.filter(
                                 owner=user,
+                                credential_version=credential_version(user),
                                 revoked_at__isnull=True,
                             )
                             .filter(

@@ -209,7 +209,7 @@ Limites par défaut : **1 Gio par fichier, 5 Gio par dossier et 100 fichiers**. 
 
 Lisez le [guide de mise à niveau et d’exploitation de la version 0.2](docs/RELIABILITY.md) (anglais), notamment avant toute modification des clés MFA. Le [changelog](CHANGELOG.md) et les [releases](https://github.com/fmacfa/liasio/releases) décrivent les versions publiées.
 
-Pour une image précompilée, ajoutez `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.0` dans `.env`, puis exécutez `docker compose pull app maintenance preview webhooks mail` et `docker compose up -d --no-build`.
+Pour une image précompilée, ajoutez `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.2` dans `.env`, puis exécutez `docker compose pull app maintenance preview webhooks mail` et `docker compose up -d --no-build`.
 
 La version 0.5 inclut les renforcements apportés après 0.4 et les migrations jusqu’à `0017`. Suivez le [guide de mise à niveau](docs/UPGRADING_0_5.md), conservez les clés d’origine et redémarrez tous les processus avec la même image. Les aperçus exigent toujours Landlock ABI 3+ ; leur désactivation conserve les téléchargements originaux. Les releases fournissent les empreintes exactes, SBOM et attestations liées au workflow, au tag et au commit.
 

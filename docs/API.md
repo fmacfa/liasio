@@ -20,7 +20,7 @@ Send JSON with `Content-Type: application/json`, except binary chunks. Use `Acce
 | GET | `uploads/{id}/status/` | read | 200, session |
 | POST | `uploads/{id}/parts/{part}/chunk/` | files:write | 200, `{ "offset": N }` |
 | POST | `uploads/{id}/finish/` | files:write | 200, complete state and collection redirect |
-| POST | `uploads/{id}/cancel/` | files:write | 200, canceled state |
+| POST | `uploads/{id}/cancel/` | files:write | 200, current state (canceled or complete) |
 | GET | `sharing-presets/` | read | 200, private reusable sharing presets |
 | GET | `links/` | read | 200, paginated link objects |
 | POST | `collections/{id}/links/` | links:write | 201, link; idempotency key required |
@@ -135,7 +135,7 @@ The fingerprint must actually be 64 lowercase hexadecimal characters; the exampl
 4. For each part, POST raw bytes (1–`chunk_bytes`, default 4 MiB) to its `chunk/` route. Send `Content-Type: application/octet-stream`, exact `Content-Length`, `Upload-Offset` and `Upload-Checksum` (lowercase SHA-256 of this chunk). Read the returned next `offset`. For a zero-byte file, skip chunks.
 5. On HTTP 409, use the response `offset` and resend from there; this handles a successful chunk whose response was lost. Status also reports durable offsets. Chunks are individually verified; the server computes its own final SHA-256. The client fingerprint is a resume hint, not a trusted malware or integrity attestation.
 6. POST `{}` to `finish/`. The server checks completeness, antivirus, quotas and link immutability before committing the files. The response is `{ "state": "complete", "redirect": "/collections/…/" }`. Repeating finish does not duplicate files. Then create a link.
-7. POST `{}` to `cancel/` to release an unfinished session. Canceling a completed session does not delete its files. Expired sessions are cleaned by maintenance after 24 hours.
+7. POST `{}` to `cancel/` to release an unfinished session. A repeat request returns the current state. If finalization already succeeded, the server returns the complete state and preserves the files. Expired sessions are cleaned by maintenance after 24 hours.
 
 Active pre-0.5 links must first be frozen from **Versions**, or revoked. New pinned links preserve their files while live links follow updates. Pass `"replace_existing": true` alongside `files` in the start manifest to replace matching paths while retaining the prior version; otherwise duplicate paths are rejected. API and browser imports share the same admission, scanning, path validation and quota code. There is no URL-fetch import, direct public blob route, base64 JSON upload or automatic file deletion API.
 

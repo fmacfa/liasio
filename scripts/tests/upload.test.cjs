@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {collect, merge, progress, validOffset} = require('../../static/upload-core.js');
+const {collect, merge, progress, validOffset, validReply} = require('../../static/upload-core.js');
 const file = name => ({name, isFile: true, file: resolve => resolve({name, size: 10})});
 const folder = (name, batches) => ({name, isDirectory: true, createReader: () => {let index = 0; return {readEntries: resolve => resolve(batches[index++] || [])};}});
 
@@ -14,6 +14,14 @@ test('later selections append, NFC duplicates never replace existing files', () 
   assert.equal(result.duplicates, 1);
   assert.deepEqual(result.files.map(item => item.path), ['café.txt', 'Folder/A.txt']);
   assert.equal(result.files[0].file.size, 10);
+});
+test('picker selections enforce depth, detect file-folder collisions and preserve the original queue', () => {
+  const original = [{path: 'Readme.txt'}], nested = [{path: 'README.txt/file.pdf'}];
+  assert.throws(() => merge(original, nested), /path/);
+  assert.throws(() => merge(nested, original), /path/);
+  assert.throws(() => merge([], [{path: 'folder/'.repeat(20) + 'photo.png'}]), /limit/);
+  assert.equal(merge(original, [{path: 'README.TXT'}]).duplicates, 1);
+  assert.deepEqual(original, [{path: 'Readme.txt'}]);
 });
 test('empty/hidden directories are reported and traversal is bounded', async () => {
   const result = await collect([folder('Empty', [[]]), file('.DS_Store')]);
@@ -33,4 +41,13 @@ test('real in-flight bytes advance the meter, only confirmed bytes complete it',
 test('resumed offsets cannot exceed declared size or become fractional/negative', () => {
   for (const value of [-1, 11, '5', 1.5, NaN, Infinity]) assert.equal(validOffset(value, 10), false);
   assert.equal(validOffset(0, 10), true); assert.equal(validOffset(10, 10), true);
+});
+test('a successful reply must acknowledge exactly one block, conflicts may resync', () => {
+  const part = {offset: 10, size: 25};
+  assert.equal(validReply(part, 5, {offset: 15}), true);
+  for (const offset of [0, 10, 11, 25]) {
+    assert.equal(validReply(part, 5, {offset}), false);
+    assert.equal(validReply(part, 5, {offset, conflict: true}), true);
+  }
+  assert.equal(validReply(part, 5, {offset: 26, conflict: true}), false);
 });

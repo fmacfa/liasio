@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import io
+import re
 import secrets
 import uuid
 
@@ -40,7 +41,10 @@ class CodeForm(forms.Form):
 
 class PasswordForm(forms.Form):
     password = forms.CharField(
-        label=_("Mot de passe actuel"), max_length=128, widget=forms.PasswordInput
+        label=_("Mot de passe actuel"),
+        max_length=128,
+        strip=False,
+        widget=forms.PasswordInput,
     )
 
 
@@ -70,6 +74,9 @@ def consume_code(user, code):
                 user.mfa_last_step = candidate
                 user.save(update_fields=["mfa_last_step"])
                 return True
+    # Only a recovery code can match these expensive password hashes.
+    if not re.fullmatch(r"[a-fA-F0-9]{16}", value):
+        return False
     for index, encoded in enumerate(user.recovery_codes):
         if check_password(value.upper(), encoded):
             user.recovery_codes.pop(index)
@@ -284,6 +291,9 @@ class MFASessionMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        # Bearer routes authenticate independently, even with a stale session cookie.
+        if request.path_info.startswith("/api/v1/"):
+            return self.get_response(request)
         if request.user.is_authenticated:
             version = request.session.get("mfa_version")
             if (version and version != str(request.user.mfa_version)) or (

@@ -12,6 +12,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import close_old_connections, connection, connections
 from django.test import Client, TestCase, TransactionTestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from openpyxl import Workbook, load_workbook
@@ -373,16 +374,12 @@ class BulkLinkTests(IsolatedFiles, TestCase):
 
     def test_transaction_rolls_back_entire_batch_and_events_on_failure(self):
         batch = self.prepare()
-        original = Event.objects.create
-        calls = []
 
-        def fails_after_first(*args, **kwargs):
-            calls.append(1)
-            if len(calls) == 2:
-                raise RuntimeError("simulated database failure")
-            return original(*args, **kwargs)
+        def fail_after_events(*args, **kwargs):
+            self.assertEqual(Event.objects.filter(kind="created").count(), 3)
+            raise RuntimeError("simulated database failure")
 
-        with patch("vault.batches.Event.objects.create", side_effect=fails_after_first):
+        with patch.object(Audit.objects, "bulk_create", side_effect=fail_after_events):
             with self.assertRaises(RuntimeError):
                 self.create(batch)
         self.assertFalse(ShareLink.objects.exists())
@@ -390,6 +387,58 @@ class BulkLinkTests(IsolatedFiles, TestCase):
         self.assertFalse(Event.objects.exists())
         batch.refresh_from_db()
         self.assertIsNone(batch.completed_at)
+
+    def test_large_batch_and_revocation_keep_queries_bounded_and_event_ids_stable(self):
+        hooks = [
+            Webhook.objects.create(
+                owner=self.user, events=["link.created", "link.revoked"]
+            )
+            for _ in range(2)
+        ]
+        batch = self.prepare(200)
+        with CaptureQueriesContext(connection) as queries:
+            response = self.create(batch)
+        self.assertEqual(response.status_code, 302)
+        self.assertLess(len(queries), 70)
+        self.assertEqual(Event.objects.filter(kind="created").count(), 200)
+        # Cross the revocation page boundary and include an already-revoked link.
+        ShareLink.objects.bulk_create(
+            [ShareLink(collection=self.folder, label=str(i)) for i in range(301)]
+        )
+        old = ShareLink.objects.create(
+            collection=self.folder, revoked_at=timezone.now()
+        )
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.post(
+                reverse("collection_delete", args=[self.folder.pk])
+            )
+        self.assertEqual(response.status_code, 302)
+        self.assertLess(len(queries), 80)
+        self.assertEqual(Event.objects.filter(kind="revoked").count(), 501)
+        self.assertFalse(old.events.exists())
+        for kind, count in (("link.created", 200), ("link.revoked", 501)):
+            ids = [
+                set(
+                    hook.deliveries.filter(kind=kind).values_list("event_id", flat=True)
+                )
+                for hook in hooks
+            ]
+            self.assertEqual(len(ids[0]), count)
+            self.assertEqual(*ids)
+
+    def test_queue_overflow_pauses_only_the_full_subscription(self):
+        full = Webhook.objects.create(owner=self.user, events=["link.created"])
+        other = Webhook.objects.create(owner=self.user, events=["link.created"])
+        full.deliveries.create(kind="link.created", payload={})
+        with patch("vault.webhooks.MAX_PENDING", 3):
+            self.assertEqual(self.create(self.prepare(3)).status_code, 302)
+        full.refresh_from_db()
+        self.assertFalse(full.active)
+        self.assertEqual(
+            full.deliveries.filter(state="canceled", error="queue_full").count(), 3
+        )
+        self.assertEqual(other.deliveries.filter(state="pending").count(), 3)
+        self.assertEqual(Audit.objects.filter(action="webhook_queue_full").count(), 1)
 
     def test_no_cross_account_access_or_trash_access_and_csrf_is_required(self):
         batch = self.prepare()

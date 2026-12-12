@@ -59,7 +59,7 @@ Version 0.5 also provides [encrypted off-server backups](OFFSITE_BACKUPS.md), [S
 
 Backups must contain **the PostgreSQL database**, **the file volume** and a separate, encrypted copy of **`.env`**. Keep the matching code version/commit. Never put backups in the repository.
 
-This script stops application writes, maintenance and webhook/email workers during export, then restarts them even if a command fails:
+The script checks which services are running before creating a backup. It stops if this check fails. During export, it pauses the application, maintenance, webhook and mail services, then restarts only those that were active, even after an error.
 
 ```sh
 scripts/backup-and-verify.sh

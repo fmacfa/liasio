@@ -11,7 +11,6 @@ from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.core.validators import RegexValidator
 from django.db import transaction
-from django.db.models import Count
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -21,8 +20,9 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 from .forms import LinkForm
 from .link_lists import MAX_LINKS, read_list, spreadsheet_response
 from .access import collections_for, collection_for, locked_collection
-from .models import Audit, Event, LinkBatch, LinkBatchItem, ShareLink
+from .models import Audit, LinkBatch, LinkBatchItem, ShareLink
 from .security import limited, rate_allowed
+from .webhooks import record_link_events
 
 MAX_SAVED_BATCHES = 100
 SINGLE_LINE = RegexValidator(
@@ -198,7 +198,7 @@ def index(request):
     batches = (
         accessible_batches(request.user)
         .select_related("collection")
-        .annotate(link_count=Count("items"))
+        .only("name", "source_rows", "created_at", "completed_at", "collection__title")
         .order_by("-created_at", "-pk")
     )
     page = Paginator(batches, 20).get_page(request.GET.get("page"))
@@ -209,7 +209,9 @@ def index(request):
             "nav": "links",
             "batches": page,
             "page": page,
-            "collections": collections_for(request.user, write=True),
+            "collections": collections_for(request.user, write=True).only(
+                "title", "owner_id"
+            ),
         },
     )
 
@@ -343,8 +345,7 @@ def complete_batch(batch, actor, labels, conditions, password_hash):
             for position, link in enumerate(links)
         ]
     )
-    for link in links:
-        Event.objects.create(link=link, kind="created")  # Transactional webhook outbox.
+    record_link_events(collection.owner_id, links, "created")
     Audit.objects.bulk_create(
         [
             Audit(actor=actor, action="link_created", target=str(link.pk))

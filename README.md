@@ -145,7 +145,7 @@ Caddy obtains and renews the TLS certificate. If you use another reverse proxy, 
 
 Versioned images are published by GitHub Actions with a software bill of materials (SBOM) and provenance. Releases also provide a compressed Docker archive for offline installation. See [releases](https://github.com/fmacfa/liasio/releases) and the [changelog](CHANGELOG.md).
 
-Set `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.0` in `.env` to use the registry image, then `docker compose pull app maintenance preview webhooks mail` and `docker compose up -d --no-build`. For source builds, keep the default and use `--build`.
+Set `LINKVAULT_IMAGE=ghcr.io/fmacfa/liasio:0.5.2` in `.env` to use the registry image, then `docker compose pull app maintenance preview webhooks mail` and `docker compose up -d --no-build`. For source builds, keep the default and use `--build`.
 
 Before upgrading from 0.1, preserve your original keys and take a complete backup. Read the [upgrade and reliability guide](docs/RELIABILITY.md), including MFA key handling, trash quotas, monitoring and restore verification.
 

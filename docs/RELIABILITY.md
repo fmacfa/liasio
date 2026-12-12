@@ -58,9 +58,9 @@ Keep monitoring tokens out of query strings, logs and public dashboards. `BACKUP
 scripts/backup-and-verify.sh
 ```
 
-This stops active application/maintenance services, dumps PostgreSQL, archives files **including trash and staged uploads**, writes SHA-256 checksums and restarts only services that were previously running. Downloads/uploads may be interrupted during that maintenance window.
+This stops the running application, maintenance, mail and webhook services, dumps PostgreSQL, archives files **including trash and staged uploads**, writes SHA-256 checksums and restarts only services that were previously running. Downloads/uploads may be interrupted during that maintenance window.
 
-It then creates a uniquely named, isolated Docker Compose project, restores the database and file archive into its own new volumes, applies migrations, and checks every stored file's complete SHA-256, recorded size, quota counters, staged offsets and MFA secret decryption. Its temporary containers and volumes are removed on exit. Only a successful check updates the source instance's backup verification record. Freshness is based on the backup snapshot time, so repeatedly checking an old backup cannot hide a stale backup schedule. The live database and files are never replaced by this test.
+It then creates a uniquely named, isolated Docker Compose project, restores the database and file archive into its own new volumes, applies migrations, and checks every stored file's complete SHA-256, recorded size, quota counters, upload manifests, staged offsets and decryption of MFA secrets, webhook settings and API receipts. Its temporary containers and volumes are removed on exit. Only a successful check updates the source instance's backup verification record. Freshness is based on the backup snapshot time, so repeatedly checking an old backup cannot hide a stale backup schedule. The live database and files are never replaced by this test.
 
 Run an existing backup check separately with:
 

@@ -2,12 +2,16 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
+# A failed process substitution would look like an empty service list. Abort
+# before creating a snapshot if we cannot determine which writers to stop.
+services="$(docker compose ps --status running --services)"
 backup_dir="backups/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-mkdir -p "$backup_dir"
+mkdir -p backups
+mkdir "$backup_dir"
 running_services=()
 while IFS= read -r service; do
   case "$service" in app|maintenance|webhooks|mail) running_services+=("$service");; esac
-done < <(docker compose ps --status running --services)
+done <<< "$services"
 restart_services() {
   if ((${#running_services[@]})); then docker compose start "${running_services[@]}"; fi
 }

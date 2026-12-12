@@ -13,11 +13,13 @@ from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.db import close_old_connections, connections
+from django.db import close_old_connections, connection, connections
 from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
+from vault.forms import CollectionForm
 from vault.models import (
     Asset,
     Branding,
@@ -105,7 +107,7 @@ class AccountTests(IsolatedFiles, TestCase):
         self.assertEqual(User.objects.count(), 1)
 
     def test_login_case_insensitive_and_logout_post_only(self):
-        user = self.account()
+        self.account()
         response = self.client.post(
             "/login/", {"email": "OWNER@EXAMPLE.COM", "password": PASSWORD}
         )
@@ -113,6 +115,34 @@ class AccountTests(IsolatedFiles, TestCase):
         self.assertEqual(self.client.get("/logout/").status_code, 405)
         self.assertRedirects(self.client.post("/logout/"), "/login/")
         self.assertFalse(self.client.session.get("_auth_user_id"))
+
+    def test_password_spaces_survive_setup_change_and_login(self):
+        password = f" {PASSWORD} "
+        data = {
+            "email": "owner@example.com",
+            "display_name": "Camille",
+            "password": password,
+            "password_confirm": password,
+        }
+        self.assertRedirects(self.client.post("/setup/", data), "/")
+        self.assertTrue(User.objects.get().check_password(password))
+        replacement = " Another-new-secure-passphrase! "
+        self.assertRedirects(
+            self.client.post(
+                "/account/",
+                {
+                    "old_password": password,
+                    "new_password1": replacement,
+                    "new_password2": replacement,
+                },
+            ),
+            "/account/",
+        )
+        self.client.logout()
+        credentials = {"email": data["email"], "password": replacement.strip()}
+        self.assertEqual(self.client.post("/login/", credentials).status_code, 200)
+        credentials["password"] = replacement
+        self.assertRedirects(self.client.post("/login/", credentials), "/")
 
     def test_login_bruteforce_is_limited(self):
         self.account()
@@ -245,6 +275,57 @@ class SharingTests(IsolatedFiles, TestCase):
         )
         self.url = reverse("share", args=[capability("share", self.link.pk)])
         self.download_url = self.url + "download/"
+
+    def test_locked_page_does_not_read_assets_or_branding(self):
+        self.link.password_hash = make_password(PASSWORD)
+        self.link.save(update_fields=["password_hash"])
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        for query in queries:
+            self.assertNotIn("vault_asset", query["sql"])
+            self.assertNotIn("vault_branding", query["sql"])
+
+    def test_collection_cards_exclude_trash_and_do_not_multiply_sizes_by_links(self):
+        Asset.objects.create(
+            collection=self.item, path="trash.txt", size=700, deleted_at=timezone.now()
+        )
+        Asset.all_objects.create(
+            collection=self.item, path="old.txt", size=300, superseded_at=timezone.now()
+        )
+        ShareLink.objects.bulk_create(
+            [ShareLink(collection=self.item, label=f"Link {i}") for i in range(12)]
+        )
+        self.client.force_login(self.owner)
+        for url in ("/", "/collections/"):
+            card = self.client.get(url).context["collections"][0]
+            self.assertEqual(
+                (card.file_count, card.file_bytes, card.link_count), (1, 5, 13)
+            )
+        detail = self.client.get(reverse("collection", args=[self.item.pk]))
+        self.assertEqual(detail.context["link_count"], 13)
+        self.assertEqual(len(detail.context["recent_links"]), 10)
+        self.assertNotIn(
+            "links", detail.context["collection"]._prefetched_objects_cache
+        )
+
+    def test_edit_cannot_restore_a_concurrently_trashed_collection(self):
+        self.client.force_login(self.owner)
+        original = CollectionForm.is_valid
+
+        def trash_after_validation(form):
+            valid = original(form)
+            Collection.objects.filter(pk=self.item.pk).update(deleted_at=timezone.now())
+            return valid
+
+        with patch.object(CollectionForm, "is_valid", trash_after_validation):
+            response = self.client.post(
+                reverse("collection_edit", args=[self.item.pk]), {"title": "Changed"}
+            )
+        self.assertEqual(response.status_code, 404)
+        self.item.refresh_from_db()
+        self.assertIsNotNone(self.item.deleted_at)
+        self.assertEqual(self.item.title, "Dossier client")
 
     def test_unique_link_page_does_not_consume_download_and_head_not_counted(self):
         self.assertEqual(self.client.head(self.url).status_code, 200)
@@ -381,10 +462,13 @@ class SharingTests(IsolatedFiles, TestCase):
     def test_csv_formula_injection_neutralized(self):
         self.link.label = '=HYPERLINK("evil")'
         self.link.save()
+        self.item.title = "\ufeff  @formula"
+        self.item.save(update_fields=["title"])
         Event.objects.create(link=self.link, kind="opened")
         self.client.force_login(self.owner)
         response = self.client.get("/activity/?export=csv")
         self.assertContains(response, "'=HYPERLINK")
+        self.assertContains(response, "'\ufeff  @formula")
 
     def test_real_pages_render(self):
         self.owner.is_staff = True
@@ -548,16 +632,22 @@ class UploadTests(IsolatedFiles, TestCase):
 
     def test_upload_rollback_removes_written_blobs(self):
         with patch(
-            "vault.storage.Asset.objects.create", side_effect=RuntimeError("db failure")
+            "vault.storage.Asset.objects.bulk_create",
+            side_effect=RuntimeError("db failure"),
         ):
             with self.assertRaises(RuntimeError):
                 add_files(
                     self.owner,
                     self.item.pk,
-                    [SimpleUploadedFile("a.txt", b"test")],
-                    ["a.txt"],
+                    [
+                        SimpleUploadedFile("a.txt", b"test"),
+                        SimpleUploadedFile("b.txt", b"more"),
+                    ],
+                    ["a.txt", "b.txt"],
                 )
-        self.assertEqual(list(Path(settings.MEDIA_ROOT).rglob("*.*")), [])
+        self.assertFalse(
+            any(path.is_file() for path in Path(settings.MEDIA_ROOT).rglob("*"))
+        )
         self.owner.refresh_from_db()
         self.assertEqual(self.owner.used_bytes, 0)
 
@@ -638,6 +728,23 @@ class MaintenanceTests(IsolatedFiles, TestCase):
 
 class ConcurrencyTests(IsolatedFiles, TransactionTestCase):
     reset_sequences = True
+
+    def test_last_rate_limit_slot_is_claimed_by_exactly_one_worker(self):
+        barrier = threading.Barrier(4)
+
+        def claim():
+            try:
+                barrier.wait(timeout=10)
+                return rate_allowed("fixture", "client", 1)
+            finally:
+                connections.close_all()
+
+        with (
+            patch("vault.security.time.time", return_value=12345),
+            ThreadPoolExecutor(max_workers=4) as pool,
+        ):
+            self.assertEqual(sum(pool.map(lambda _: claim(), range(4))), 1)
+        self.assertEqual(RateBucket.objects.get().hits, 1)
 
     def test_two_simultaneous_one_use_downloads_only_one_authorized(self):
         owner = self.account()
